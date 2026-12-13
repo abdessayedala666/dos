@@ -1,0 +1,641 @@
+================================================================================
+ OS PROJECT - CODE ADDED TO THE SEXTANT BASE PROJECT
+================================================================================
+Every added code section is marked in the sources with:
+    // [ADDED FOR OS PROJECT - FEATURE: <name>]      (C++ files)
+    # [ADDED FOR OS PROJECT - FEATURE: <name>]       (Makefile)
+This file lists all added code, organised by folder and file. Code that was
+already in the base project is NOT listed as added (only the changes to it).
+
+Features so far:
+    1. Static Level     - graphics mode + drawing of the level (girders, ladders, goal)
+    2. Player Movement  - stick character (walk, jump, gravity, ladders), win
+                          condition, timer-paced player thread + render loop,
+                          mutex on the shared game state
+    3. Portal           - the enemy: a portal behind the goal throws balls;
+                          a ball hit = YOU LOSE, Enter restarts the stage
+                          (first called "AI Player": files AIPlayer.*, renamed)
+    4. Rival AI         - second player, red, controlled by the computer: races
+                          the human to the goal with the same movement rules;
+                          if it arrives first = RED WINS, Enter restarts.
+                          Also: black background.
+
+Threads of the game (current state):
+    thread 0  (boot thread)  game_main: creates everything, then render loop
+    thread 1  PlayerThread   human player: reads the keyboard, moves the character,
+                             checks the goal, restarts the stage on Enter
+    thread 2  PortalThread   enemy: decides when to throw, moves the balls,
+                             detects when a ball hits the human or the rival
+    thread 3  RivalThread    computer player: chooses its virtual keys with
+                             simple rules, moves with update_player, checks the goal
+    IRQ0 (timer, 1000 Hz)    game_tick: every 20 ms V(player_frame), V(portal_frame),
+                             V(rival_frame), V(render_frame), then sched_clk
+                             (preemptive Round Robin)
+    IRQ1 (keyboard)          handler_keyboard (existing): fills key_pressed[]
+Synchronisation:
+    Mutex state_lock         protects GameState (player, rival, balls, status);
+                             taken by the 4 threads, always for a short time, and
+                             it is the only lock of the game -> no circular wait,
+                             no deadlock
+    Semaphore player_frame   timer interrupt -> player thread (one frame = 20 ms)
+    Semaphore portal_frame   timer interrupt -> portal thread
+    Semaphore rival_frame    timer interrupt -> rival thread
+    Semaphore render_frame   timer interrupt -> render loop
+Why these threads (course "Ordonnancement" / project rules):
+    - the project requires several synchronised threads and 2 players (one
+      human, one computer): one thread per player (human, rival) is the
+      natural split, and the enemy (portal) is a third independent actor;
+    - the render loop is separate so that drawing (slow) never delays input
+      or the AI: each thread only does one job, at its own pace;
+    - none of them busy-waits: between frames all of them are WAITING on
+      their semaphore, and the CPU halts (hlt) when nobody is ready.
+See also cours.txt: the course chapters and where each concept is used.
+
+
+================================================================================
+ FEATURE 1: STATIC LEVEL
+================================================================================
+Goal: switch to graphics mode and display the level of the game. No threads
+yet: the drawing loop runs in the main kernel thread (thread 0). It is the
+base that the next steps (timer-driven threads, player, AI) draw on.
+
+--------------------------------------------------------------------------------
+ Folder: Applications/Platformer/   (new folder, contains the whole game)
+--------------------------------------------------------------------------------
+
+File: Applications/Platformer/Graphics.h
+    - typedef GameScreen
+        What : BochsScreen<Indexed8>, the Bochs driver in 8 bits palette mode.
+        Why  : one name for the screen type, so the depth can be changed in
+               one place. 8 bits = 1 byte per pixel = cheapest frame to draw.
+        OS   : device driver (Bochs VBE card, I/O ports 0x1CE/0x1CF, video
+               memory found on the PCI bus).
+    - typedef PaletteColor
+        What : one byte, an index in the 256 colour palette.
+        Why  : named PaletteColor because "Color" already exists in the
+               kernel (enum of text mode colours in sextant/types.h).
+    - SCREEN_WIDTH / SCREEN_HEIGHT : 640 x 400, the resolution of the game.
+    - COLOR_BACKGROUND / COLOR_GIRDER / COLOR_LADDER / COLOR_GOAL
+        What : palette indices (palette_vga: index = hue * 16 + luminance).
+    - fill_rect() prototype (see Graphics.cpp).
+    Interactions: included by Level.h and Game.cpp.
+
+File: Applications/Platformer/Graphics.cpp
+    - void fill_rect(GameScreen *screen, int x, int y, int w, int h, PaletteColor color)
+        What : fills a rectangle in the hidden page of the screen. The
+               rectangle is first clipped to the screen (0..639 x 0..399);
+               if nothing is left, nothing is written.
+        Why  : the driver only draws squares (plot_square) and never checks
+               its coordinates: drawing partly off-screen writes outside the
+               frame, i.e. into other memory.
+        OS   : memory protection by hand / buffer overflow (course "Activite"):
+               the kernel has no memory protection, so the code must check
+               its own bounds. Memory-mapped device: writing the pixel
+               bytes in video memory is what draws on the screen.
+        Interactions: uses BochsScreen::paint(); used by Level.cpp, and
+               later by the render code for the player and the obstacles.
+        Tested: rectangles across each edge are cut, fully off-screen and
+               negative-size rectangles draw nothing, no kernel panic.
+
+File: Applications/Platformer/Level.h
+    - struct Rect { x, y, w, h }
+        What : a rectangle in screen coordinates.
+        Why  : plain struct without constructor, so the constant tables are
+               filled by the compiler at build time. Important because
+               Sextant never runs the constructors of global objects.
+        OS   : memory - global/static data vs stack vs heap (course
+               "Activite"); initialised data section of the kernel image.
+    - GIRDER_COUNT (5), LADDER_COUNT (4)
+    - extern const Rect GIRDERS[], LADDERS[], GOAL : declarations of the level data.
+    - draw_level() prototype.
+    Interactions: included by Level.cpp and Game.cpp; the tables will be
+    reused by the player physics (collisions with girders and ladders).
+
+File: Applications/Platformer/Level.cpp
+    - const Rect GIRDERS[5]
+        What : the 5 girders, bottom to top, 80 pixels apart (floor at y=376,
+               then 296, 216, 136, short top girder at 72). Gaps alternate
+               right / left (x 560..640, then 0..80, then 560..640).
+               (Feature 3: top girder widened from x 200..440 to 200..480
+               to hold the portal behind the goal.)
+        Why  : the level is described once as data; the gaps will let the
+               obstacles fall from one girder to the next.
+    - const Rect LADDERS[4]
+        What : one ladder between each pair of girders. y = top of the upper
+               girder, h = distance to the top of the lower girder.
+        Why  : so climbing goes exactly from one walking surface to the next.
+    - const Rect GOAL
+        What : 28x28 square standing on the top girder; reaching it = win.
+    - static void draw_ladder(GameScreen *screen, const Rect *ladder)
+        What : draws one ladder: 2 vertical rails + a rung every 10 pixels.
+        Why  : a ladder must look different from a wall; private to this file.
+    - void draw_level(GameScreen *screen)
+        What : draws the ladders, then the girders on top of them, then the goal.
+        Why  : one call draws the whole level into the hidden page.
+    Interactions: uses fill_rect (Graphics.cpp); called by game_main (Game.cpp).
+
+File: Applications/Platformer/Game.h
+    - void game_main() prototype, documented as "never returns".
+
+File: Applications/Platformer/Game.cpp
+    - void game_main()
+        What : creates the 640x400 Bochs screen, switches to graphics mode
+               (init), loads palette_vga, writes "game: level displayed" on
+               the serial port, then loops forever: clear the hidden page,
+               draw_level, swapBuffer.
+               If the graphics mode is unavailable, writes the reason on the
+               serial port and halts the CPU (hlt) forever.
+        Why  : entry point of the game. The screen is a LOCAL variable
+               because global constructors are not run by Sextant (a global
+               BochsScreen would have a width and height of 0). game_main
+               never returns, so its local variables stay valid.
+        OS   : device driver usage (init programs the card through I/O
+               ports), double buffering with page flipping (swapBuffer
+               changes the display start register), stack lifetime of
+               local variables (course "Activite"), serial port driver for
+               debugging (the text screen is unusable in graphics mode).
+        Note : this busy loop was replaced in Feature 2 by the render loop
+               paced by the timer interrupt (see FEATURE 2, Game.cpp).
+        Interactions: called by Sextant_main (sextant/main.cpp); uses
+               Graphics (screen, colours), Level (draw_level), SerialPort,
+               palette_vga (sextant/sprite.cpp).
+
+--------------------------------------------------------------------------------
+ Folder: sextant/   (existing file modified)
+--------------------------------------------------------------------------------
+
+File: sextant/main.cpp
+    Added:
+    - #include <Applications/Platformer/Game.h>
+    - call game_main() at the end of Sextant_main (after checkBus(0), which
+      must run before the screen init to know the video memory address).
+    Removed (old demo logic, no longer needed):
+    - demo_vga(), demo_bochs_8(), demo_bochs_32() and their call.
+    - unused includes: SerialPort.h, Keyboard.h, cpu_context.h, Spinlock.h,
+      vga.h, BochsScreen.h, sprite.h.
+    - unused global "int i" and the unused linker symbols __b_kernel,
+      __b_data, __e_data, __b_stack, __e_load (only __e_kernel is used).
+    Comments: every remaining line of main.cpp now has a comment explaining
+    its role (existing kernel initialisation code, not counted as added).
+
+--------------------------------------------------------------------------------
+ Root folder
+--------------------------------------------------------------------------------
+
+File: Makefile
+    - OBJECTSNAMES: added Graphics Level Game (the game files);
+      removed Clock Hello InfiniteHello Prod Cons (deleted TP applications).
+    Why: the Makefile compiles only the objects listed there; files are
+    found by name in the subfolders (VPATH), so names must be unique.
+    - Feature 2: added GameTimer Player.
+    Note: the Makefile only rebuilds a .o when its own .cpp/.h changes, not
+    when another header it includes changes: run "make clean" after editing
+    a shared header such as GameState.h or Graphics.h.
+
+--------------------------------------------------------------------------------
+ Deleted files (old TP exercises, not used by the game)
+--------------------------------------------------------------------------------
+    Applications/Clock/Clock.{h,cpp}                  (TP2 text-mode clock)
+    Applications/HelloThread/Hello.{h,cpp}            (TP6 rendezvous exercise)
+    Applications/HelloThread/InfiniteHello.{h,cpp}    (TP6 spinlock exercise)
+    Applications/ProdCons/Prod.{h,cpp}, Cons.{h,cpp}  (TP6 producer/consumer)
+    Kept: Applications/Random (will be used by the AI player).
+
+
+================================================================================
+ FEATURE 2: PLAYER MOVEMENT
+================================================================================
+Goal: a stick character controlled with Z Q S D (+ Space), able to walk,
+jump, fall, climb the ladders, and win by touching the green goal.
+This is where the OS concepts of the course appear: the character is moved
+by its own THREAD, paced by the TIMER INTERRUPT through SEMAPHORES (passive
+waiting), and the data it shares with the render loop is protected by a MUTEX.
+
+Controls (AZERTY positions; on a QWERTY keyboard Z = W and Q = A):
+    Q / D   walk left / right (also in the air)
+    Z       climb up when on a ladder, otherwise jump
+    S       climb down
+    Space   jump
+A jump starts only when the key is newly pressed (holding it does not repeat).
+
+--------------------------------------------------------------------------------
+ Folder: Applications/Platformer/
+--------------------------------------------------------------------------------
+
+File: Applications/Platformer/GameState.h   (new)
+    - PLAYER_WIDTH / PLAYER_HEIGHT (12 x 24), PLAYER_START_X / PLAYER_START_Y
+      (left of the floor, feet on y = 376).
+    - enum PlayerMode { MODE_ON_GROUND, MODE_IN_AIR, MODE_ON_LADDER }
+        What : what the character is doing; decides the allowed moves.
+    - struct Player { x, y, vy, mode }
+        What : position (top-left corner), vertical speed, mode.
+    - enum GameStatus { STATUS_PLAYING, STATUS_WON }
+    - struct GameState { player, status }
+        What : ALL the data shared between threads.
+        OS   : shared resource -> critical section. Every access is done
+               while holding the mutex state_lock (see Player.cpp, Game.cpp).
+    Interactions: included by Player.h and Game.cpp.
+
+File: Applications/Platformer/GameTimer.h / GameTimer.cpp   (new)
+    - FRAME_TICKS = 20 (timer at 1000 Hz -> one frame every 20 ms = 50 fps)
+    - static Semaphore *player_frame, *render_frame
+        What : pointers to the semaphores created by game_main.
+        Why  : pointers initialised to 0 at build time (no constructor:
+               Sextant does not run global constructors).
+    - static volatile unsigned int game_ticks
+        What : number of timer interrupts. volatile because it is modified
+               in an interrupt handler.
+    - static void release_frame(Semaphore *frame)
+        What : V() on the semaphore, only if no frame is already pending
+               (value <= 0), so a late thread runs once, not several frames
+               in a row.
+        OS   : semaphore V() called from an interrupt handler: allowed because
+               V never blocks (P would be forbidden: a handler cannot sleep).
+               Interrupts are disabled in the handler, so getValue() + V()
+               cannot be interleaved with a thread.
+    - static void game_tick(int irq)
+        What : the new IRQ0 routine: counts the tick, every 20 ticks releases
+               one frame for the player thread and one for the render loop,
+               then calls sched_clk(irq).
+        Why  : only ONE routine can be installed per IRQ (irq_set_routine), and
+               main.cpp had installed sched_clk; game_tick replaces it but
+               still calls it, so preemption keeps working.
+        OS   : hardware interrupts (IRQ0, PIC, handler), preemptive scheduling
+               (sched_clk -> thread_yield, Round Robin, 1 ms quantum),
+               passive waiting (threads sleep on P() until this handler wakes them).
+    - void game_timer_start(Semaphore *player_tick, Semaphore *render_tick)
+        What : stores the two semaphores, then installs game_tick on IRQ0.
+        Why  : pointers are set before the handler is installed, so the
+               handler never sees half-initialised data.
+    Interactions: called once by game_main; wakes PlayerThread::run and the
+    render loop of game_main.
+
+File: Applications/Platformer/Player.h / Player.cpp   (new)
+    - constants WALK_SPEED 2, CLIMB_SPEED 2 (pixels per frame = 100 px/s),
+      JUMP_SPEED 9, GRAVITY 1, MAX_FALL_SPEED 6 (jump height ~36 px;
+      was 7 / 28 px, raised in Feature 3 so balls can be jumped over).
+      Integers only: the context switch does not save the FPU, so float
+      variables would be corrupted when two threads use them.
+    - class PlayerThread : public Threads
+        Members: state (GameState*), state_lock (Mutex*), frame (Semaphore*),
+                 keyboard (Keyboard), jump_was_held (bool).
+        OS   : a thread of the kernel, created with Threads::start()
+               (create_kernel_thread: TCB + 8 KB stack + READY state).
+    - struct PlayerInput { left, right, up, down, jump }
+        What : the keys of one frame, read before taking the mutex.
+    - static int center_x(const Player*), static int feet_y(const Player*)
+        What : middle column and line under the feet, used by every rule.
+    - static bool standing_on_girder(const Player*)
+        What : feet exactly on a girder top and middle of the body above it.
+        Why  : detects walking past the edge of a girder (then the player falls).
+    - static int ladder_at(const Player*)
+        What : index of the ladder the player can use (middle inside the
+               ladder width, feet between its top and bottom), or -1.
+    - static void walk(Player*, const PlayerInput*)
+        What : Q / D move 2 px per frame, kept inside the screen.
+    - static void fall(Player*)
+        What : gravity (+1 per frame, max 6); if the feet cross the top of a
+               girder while going down, the player lands on it exactly.
+        Why  : going up never collides: the jump (~36 px) cannot reach the
+               girder above (70 px of free space), which keeps the rule simple.
+    - static void update_player(Player*, const PlayerInput*)
+        What : one frame of movement, depending on the mode:
+               ON_LADDER: Z / S move, until the top or bottom of the ladder.
+               ON_GROUND: Z / S grab a ladder if one is here; else a new
+                          press of Z / Space jumps; Q / D walk; falling off an
+                          edge switches to IN_AIR.
+               IN_AIR   : Q / D still move, gravity and landing.
+    - static bool touches_goal(const Player*)
+        What : rectangle overlap between the character and GOAL.
+    - PlayerThread::PlayerThread(GameState*, Mutex*, Semaphore*)
+        What : stores the shared objects (the object is a local of game_main,
+               so its constructor runs).
+    - void PlayerThread::run()
+        What : loop: P(frame) -> read keys -> lock -> update_player + goal
+               check -> unlock. When the goal is reached, prints a message
+               on the serial port and returns.
+        OS   : passive waiting (P puts the thread in WAITING; the timer V
+               makes it READY again); critical section kept short (keys
+               read before locking); thread termination: returning from
+               run() ends the thread (Threads::startme -> thread_exit:
+               ZOMBIE, then its slot becomes EMPTY again).
+    Interactions: uses Level tables (GIRDERS, LADDERS, GOAL), Keyboard
+    (key_pressed[] filled by the keyboard interrupt), the mutex and
+    semaphore created by game_main.
+
+File: Applications/Platformer/Graphics.h / Graphics.cpp   (modified)
+    - COLOR_PLAYER 30 (light yellow), COLOR_TEXT 15 (white).
+    - struct Glyph { letter, rows[5] } and static const Glyph FONT[]
+        What : 5x5 block letters, only those the game writes (Y O U W I N).
+        Why  : there is no font in graphics mode.
+    - void draw_text(GameScreen*, const char *text, int x, int y, int scale, PaletteColor)
+        What : draws each letter as squares of 'scale' pixels (uses fill_rect,
+               so it is clipped too). Unknown characters leave a blank space.
+
+File: Applications/Platformer/Game.cpp   (modified)
+    - static void draw_player(GameScreen*, const Player*)
+        What : the stick character in its 12x24 box: head, body, arms, legs.
+    - static void draw_win_banner(GameScreen*)
+        What : green box in the middle of the screen with "YOU WIN".
+    - game_main(), new part:
+        What : creates the GameState (player on the floor, status PLAYING),
+               the Mutex state_lock, the semaphores player_frame and
+               render_frame (value 0), the PlayerThread; starts the thread,
+               then calls game_timer_start. game_main then becomes the
+               render loop: P(render_frame) -> lock -> copy player and
+               status -> unlock -> clear, draw_level, draw_player, banner
+               if won -> swapBuffer.
+        Why  : the copy is taken inside the critical section and the drawing
+               (much slower) is done outside it, on the copy, so the player
+               thread is never blocked while a frame is being drawn.
+               The copy is done field by field: the kernel has no memcpy.
+               All these objects are locals of game_main, which never
+               returns (global constructors are not run by Sextant).
+        OS   : thread 0 (the boot thread) used as the render thread; mutual
+               exclusion with a mutex (a semaphore initialised to 1 that only
+               its owner can release); passive waiting on a semaphore.
+
+--------------------------------------------------------------------------------
+ Tests done (QEMU)
+--------------------------------------------------------------------------------
+    - Walking: 2 s of D moves the character 200 px (100 px/s as expected);
+      releasing the key stops it (checked in the video memory itself).
+    - Jump: captured in the air ~12 px above the girder, then lands back.
+    - Ladders: the character snaps on the ladder, climbs, and stands on the
+      upper girder; also climbs down.
+    - Full level: an automatic player went from the floor up the 4 ladders
+      to the goal: "YOU WIN" is displayed and the serial port shows
+      "game: goal reached, player thread ends".
+
+
+================================================================================
+ FEATURE 3: PORTAL  (first named "AI Player")
+================================================================================
+Goal: an enemy controlled by the computer (at first it was the only computer
+actor; since Feature 4 the red rival is the computer PLAYER and the portal
+is the enemy/hazard).
+A portal behind the green door throws balls at random intervals. They roll
+along the girders and fall through the gaps, zigzagging down to the floor.
+A ball touching the character = YOU LOSE; Enter restarts the stage, until
+the player wins. Balls can be jumped over.
+OS concepts: a second thread working on the SAME shared data as the player
+thread (mutual exclusion with the one mutex), its own timer-released
+semaphore (passive waiting), and thread termination when the game is won.
+
+Rules of the AI (presentation: "how the AI plays"):
+    - throws one ball, then waits a random delay before the next one:
+      1.2 to 3 s, or 0.8 to 1.8 s once the player is on girder 2 or higher
+      (it gets more aggressive as the player gets close to the goal);
+    - it never stops throwing while the game runs: the pool (MAX_BALLS = 20)
+      is sized for the worst case (a ball lives ~15.5 s, one throw every
+      0.8 s at most -> ~20 balls), and every ball frees its slot when it
+      leaves the screen (see move_ball and the bug below).
+
+--------------------------------------------------------------------------------
+ Folder: Applications/Platformer/
+--------------------------------------------------------------------------------
+
+File: Applications/Platformer/GameState.h   (modified)
+    - MAX_BALLS 20 (sized so the pool never fills up, see above), BALL_SIZE 10.
+    - struct Ball { active, x, y, vy, dir }
+        What : one ball; inactive balls are free slots of the pool.
+        Why  : a fixed array instead of new/delete: the kernel heap is a bump
+               allocator that never frees memory (sextant/memory/memory.cpp).
+    - STATUS_LOST added to GameStatus.
+    - Ball balls[MAX_BALLS] added to GameState (shared, protected by the mutex).
+    - void game_reset(GameState*) prototype (defined in Game.cpp).
+
+File: Applications/Platformer/Portal.h / Portal.cpp   (new; first named AIPlayer.h / AIPlayer.cpp)
+    - BALL_SPEED 3 (pixels per frame = 150 px/s).
+    - class PortalThread : public Threads   (first named AIThread)
+        Members: state, state_lock, frame (same idea as PlayerThread),
+                 random (Random, reused from Applications/Random),
+                 frames_until_throw (countdown before the next ball).
+        OS   : third kernel thread of the game.
+    - static bool ball_on_girder(const Ball*)
+        What : bottom of the ball on top of a girder, middle above it.
+    - static void move_ball(Ball*)
+        What : rolls 3 px in its direction when on a girder; otherwise falls
+               straight down with gravity and reverses its direction when it
+               lands. Leaving the screen frees the slot.
+        Why  : with the alternating gaps, "reverse on landing" is enough to
+               make the balls zigzag down the whole level (no path data).
+        Bug fixed: a ball leaving the floor on the left loses its ground
+               while still partly on screen (x between -9 and -1), falls
+               straight down forever and was never freed (only the x test
+               existed). After a few throws the pool was full of invisible
+               balls and the AI stopped throwing. Fix: a ball below the
+               screen (y > SCREEN_HEIGHT) is freed too. Found by reading the
+               guest video memory: 7 balls at 45 s, 0 balls at 75 s.
+    - static void throw_ball(GameState*)
+        What : first free slot -> new ball just left of the portal, rolling left.
+    - HIT_INSET 2 and static bool ball_hits_player(const Ball*, const Player*)
+        What : rectangle overlap between a ball and the body of the character
+               (the 2 px arm tips on each side do not count).
+        Why  : gives about 8 frames (160 ms) of margin to time a jump.
+    - static int next_delay(Random*, const Player*)
+        What : the decision rule of the AI (see "Rules of the AI" above).
+    - PortalThread::PortalThread(GameState*, Mutex*, Semaphore*)
+        What : stores the shared objects; first ball after 50 frames (1 s).
+    - void PortalThread::run()
+        What : loop: P(frame) -> lock -> if PLAYING: countdown / throw, move
+               every active ball, check hits (-> STATUS_LOST) -> unlock.
+               Serial message on a hit. When the game is WON, prints a
+               message and returns (the thread ends).
+        Why  : hits are detected only in this thread, so a hit is counted
+               exactly once; while LOST, the AI does nothing.
+        OS   : passive waiting on its own semaphore, critical section on the
+               shared GameState (the player thread reads and writes the same
+               data: without the mutex, the player could be moved while a
+               ball is being tested against it), thread termination.
+    Interactions: reads the player position, writes balls and status;
+    uses Level (GIRDERS, PORTAL), Player.h (GRAVITY, MAX_FALL_SPEED).
+
+File: Applications/Platformer/GameTimer.h / GameTimer.cpp   (modified)
+    - static Semaphore *portal_frame, released every frame in game_tick.
+    - game_timer_start(..., portal_tick, ...): new portal_tick argument.
+
+File: Applications/Platformer/Player.h / Player.cpp   (modified)
+    - JUMP_SPEED 7 -> 9 (jump ~36 px high: clears a 10 px ball).
+    - PlayerThread::run(): reads Enter (AZERTY::K_RETURN); moves the character
+      only while PLAYING; when LOST and Enter is held, calls game_reset
+      (inside the critical section).
+
+File: Applications/Platformer/Level.h / Level.cpp   (modified)
+    - const Rect PORTAL = { 448, 40, 24, 32 }: on the top girder, behind the goal.
+    - top girder widened to x 200..480 to hold the portal.
+    - draw_level(): draws the portal (purple frame, darker inside).
+
+File: Applications/Platformer/Graphics.h / Graphics.cpp   (modified)
+    - COLOR_BALL 92 (pink), COLOR_PORTAL 104, COLOR_PORTAL_INSIDE 100
+      (purples), COLOR_LOSE 70 (dark red).
+    - FONT: letters L S E P R T added (for "YOU LOSE" and "PRESS ENTER").
+
+File: Applications/Platformer/Game.cpp   (modified)
+    - void game_reset(GameState*)
+        What : player on the floor, all balls inactive, status PLAYING.
+        Why  : one function for the start of the game and for the restart.
+    - static void draw_ball(GameScreen*, const Ball*): two crossed rectangles.
+    - static void draw_lose_banner(GameScreen*): "YOU LOSE" / "PRESS ENTER".
+    - game_main(): creates portal_frame and the PortalThread, starts it, passes
+      portal_frame to game_timer_start; the render loop also copies the balls
+      inside the critical section and draws them, and the lose banner.
+
+File: Makefile   (modified)
+    - Portal added to OBJECTSNAMES (first as AIPlayer).
+
+--------------------------------------------------------------------------------
+ Tests done (QEMU)
+--------------------------------------------------------------------------------
+    - Balls come out of the portal and zigzag down to the floor, then leave
+      the screen (their slot is reused).
+    - Standing still: the player is hit, "YOU LOSE / PRESS ENTER" appears,
+      the balls freeze, the serial port shows "game: player hit by a ball".
+    - Enter: the stage restarts (player on the floor, no ball) and the AI
+      throws again.
+    - Jumping over balls: test builds that jump automatically when a floor
+      ball is at a fixed distance: jumping at 4, 12 or 24 px from the ball
+      survived 75-90 s (every ball cleared); jumping at 45 px (too early)
+      gets hit, as expected. Margin: roughly 1 to 28 px, about 9 frames.
+
+
+================================================================================
+ FEATURE 4: RIVAL AI  (+ black background)
+================================================================================
+Goal: a second player like the human, drawn in red, controlled by the
+computer. It races the human to the green goal. If it touches the goal
+first: "RED WINS / PRESS ENTER" and Enter restarts the stage. It is good but
+beatable: it gets hit by balls sometimes (then goes back to its start), and
+it stops in front of balls while the human can keep moving.
+Also: the background is now black.
+OS concepts: a fourth thread, released by its own semaphore (passive
+waiting), sharing GameState under the same single mutex (no new lock, so
+still no deadlock possible). The rival uses EXACTLY the human's movement
+code (update_player), it only replaces the keyboard by "virtual keys"
+chosen by rules: same physics, the only difference is who presses the keys.
+
+Rules of the rival (presentation: "how the rival thinks"), checked in this
+order every frame (Rival.cpp: decide):
+    1. on a ladder               -> press up (keep climbing);
+    2. in the air (jumping)      -> no key, gravity does the rest;
+    3. a ball rolls towards me on my girder, 6 to 30 px away
+                                 -> stop; each frame, jump with 1 chance in 3.
+                                    Mostly it jumps in time; sometimes it
+                                    jumps too early or too late and is hit
+                                    (that is the "random" part, it makes it
+                                    beatable);
+    4. otherwise                 -> walk to the ladder of my girder (ladder i
+                                    joins girder i to i + 1) and press up;
+                                    on the top girder, walk to the goal.
+    Not handled on purpose (keeps it simple, and beatable): balls falling
+    from above, and balls arriving while it is on a ladder.
+
+--------------------------------------------------------------------------------
+ Folder: Applications/Platformer/
+--------------------------------------------------------------------------------
+
+File: Applications/Platformer/Rival.h / Rival.cpp   (new)
+    - class RivalThread : public Threads
+        Members: state, state_lock, frame (same as PlayerThread), random
+                 (Random, from Applications/Random).
+        OS   : fourth kernel thread of the game.
+    - DANGER_MIN 6, DANGER_MAX 30, JUMP_CHANCE 3: the numbers of rule 3.
+        Why  : jumping 1 to 28 px before a ball clears it (measured in
+               Feature 3 tests); 6..30 is a little wider than that, so most
+               jumps succeed and a few fail.
+    - static int girder_under(const Player*)
+        What : index of the girder under the feet, or -1. Since ladder i
+               joins girder i to i + 1, it is also the next ladder to take.
+    - static bool ball_coming(const GameState*, const Player*)
+        What : a ball on the same girder line, rolling towards the rival,
+               between DANGER_MIN and DANGER_MAX px away.
+    - static void decide(const GameState*, const Player*, Random*, PlayerInput*)
+        What : the 4 rules above; fills a PlayerInput like the keyboard would.
+    - RivalThread::RivalThread(GameState*, Mutex*, Semaphore*): stores them.
+    - void RivalThread::run()
+        What : loop: P(frame) -> lock -> if PLAYING: decide, update_player,
+               goal -> STATUS_RIVAL_WON -> unlock. Returns when the human won.
+        Why  : decide() reads the balls, so it runs inside the critical
+               section (the portal thread moves them at the same time).
+        OS   : passive waiting, critical section, thread termination.
+    Interactions: reads the balls (written by the portal thread), writes
+    state->rival and status; uses Player (update_player, touches_goal),
+    Level (GIRDERS, LADDERS, GOAL).
+
+File: Applications/Platformer/Player.h / Player.cpp   (modified)
+    - struct PlayerInput moved from Player.cpp to Player.h; update_player()
+      and touches_goal() are no longer static (declared in Player.h).
+        Why  : the rival reuses the human's movement code instead of a copy.
+    - PlayerThread::run(): Enter also restarts after STATUS_RIVAL_WON.
+
+File: Applications/Platformer/GameState.h   (modified)
+    - RIVAL_START_X 0 (20 px behind the human), STATUS_RIVAL_WON,
+      Player rival in GameState.
+
+File: Applications/Platformer/Portal.h / Portal.cpp   (modified; renamed from AIPlayer.*)
+    - PortalThread::run(): also tests every ball against the rival; a hit
+      sends the rival back to its start (the game goes on). Serial message
+      "game: rival hit by a ball, back to start".
+        Why  : hits are only detected in the portal thread (one place, so a
+               hit is counted once), as for the human.
+
+File: Applications/Platformer/GameTimer.h / GameTimer.cpp   (modified)
+    - static Semaphore *rival_frame, released every frame in game_tick.
+    - game_timer_start(player_tick, portal_tick, rival_tick, render_tick).
+
+File: Applications/Platformer/Graphics.h / Graphics.cpp   (modified)
+    - COLOR_BACKGROUND 144 (dark blue) -> 0 (black).
+    - COLOR_RIVAL 255 and RIVAL_RED_R/G/B (63, 8, 8): the palette has no
+      bright red, so entry 255 (unused) is overwritten before set_palette.
+    - FONT: letter D added (for "RED WINS").
+
+File: Applications/Platformer/Game.cpp   (modified)
+    - game_reset(): also puts the rival back at its start.
+    - draw_player(): new colour argument (yellow human, red rival).
+    - static void draw_rival_won_banner(GameScreen*): red box, "RED WINS" /
+      "PRESS ENTER".
+    - game_main(): sets palette entry 255 to red before set_palette; creates
+      portal_frame, rival_frame, the PortalThread and the RivalThread,
+      starts them; the render loop also copies the rival inside the critical
+      section, draws it (before the human, so the human stays on top) and
+      the RED WINS banner.
+
+File: Makefile   (modified)
+    - Rival added to OBJECTSNAMES.
+
+--------------------------------------------------------------------------------
+ Tests done (QEMU)
+--------------------------------------------------------------------------------
+    - Build from scratch (make clean && make): no error, no warning in the
+      game files.
+    - Background is black (screenshot: most common pixel 000000).
+    - Normal build, nobody pressing keys: the rival walks and climbs on its
+      own (third girder after 25 s); the idle human is hit -> YOU LOSE, and
+      the rival freezes too (it only plays while PLAYING).
+    - Test build where the human cannot be hit (temporary change in
+      Portal.cpp, removed after the test): the rival climbs the whole level,
+      waits for / jumps over the balls, touches the goal in less than 30 s,
+      and "RED WINS / PRESS ENTER" is shown in red.
+    - Every thread uses the same 20 ms frame: the rival, the human and the
+      balls all move at the same speed as before (no slowdown with 4 threads).
+
+
+================================================================================
+ REPOSITORY SETUP
+================================================================================
+File: .gitignore   (modified, rules added at the end)
+    - build/: everything make and QEMU generate is ignored (*.o, the kernel
+      image sextant.elf, serial output). Kept on purpose, with "!" rules:
+      grub.iso, build/boot/grub/ (menu.lst, stage2_eltorito) and
+      build/all-o/.all-objects. They are not generated: without them a fresh
+      clone cannot boot (no GRUB CD) or build (no folder for the .o files).
+      Checked by copying only the files git keeps into an empty folder:
+      make + boot work, serial shows "game: player, portal and rival threads started".
+    - *:Zone.Identifier: Windows download markers created when files are
+      copied into WSL (no content, the existing ones were deleted).
+    - cours/ and Project.pdf: course material (chapter notes, copy of the
+      lab code, project subject), kept locally but not part of the project.
+
+File: BUILD.md   (new)
+    - How to install the tools, clone, build (make), launch (make run_gui),
+      the controls, the serial debug messages and common problems.

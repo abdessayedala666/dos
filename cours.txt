@@ -1,0 +1,257 @@
+COURSE CONCEPTS USED IN THE PROJECT
+===================================
+
+This file lists the parts of the course (the chapter files in cours/) that the
+platform game uses, and shows where each one is in the code. Each chapter
+lists its elements in the order the course gives them:
+  [USED]      the game relies on it directly (file and function named)
+  [INDIRECT]  the kernel uses it and the game runs on top of it, but we did not write code for it
+  [NOT USED]  not needed by the game, with the reason
+
+The game files are in Applications/Platformer/. code.txt describes them file
+by file. This file goes the other way: it starts from the course and points
+to the code.
+
+Threads in the running game (4 threads + idle):
+  thread 0 (game_main, the boot thread) -> render loop       (Game.cpp)
+  PlayerThread                           -> human player      (Player.cpp)
+  PortalThread                           -> throws the balls  (Portal.cpp)
+  RivalThread                            -> red computer player (Rival.cpp)
+Shared objects: 1 Mutex (state_lock) + 4 Semaphores (one frame semaphore per thread).
+
+
+-------------------------------------------------------------------------------
+1. intro  (Hardware architecture, compilation, boot)
+-------------------------------------------------------------------------------
+[INDIRECT] Processor / assembler
+    The game is plain C++. The one piece of assembler it uses is
+    `asm volatile("hlt")` in game_main (Game.cpp): if graphics mode fails, the
+    CPU sleeps forever instead of spinning.
+[USED] Compilation
+    Makefile: we added Graphics Level Game GameTimer Player Portal Rival to
+    OBJECTSNAMES, and removed Clock Hello InfiniteHello Prod Cons. The kernel
+    is built freestanding (-nostdinc -fno-builtin -fno-rtti -fno-exceptions),
+    so there is no C library: no memcpy, no printf, no new/delete. That is
+    why the render loop copies the state field by field (Game.cpp), and why
+    text is drawn with our own 5x5 font (Graphics.cpp: FONT, draw_text).
+[INDIRECT] Boot: BIOS -> GRUB -> kernel
+    QEMU boots GRUB from grub.iso. GRUB loads sextant.elf over TFTP
+    (build/boot/grub/menu.lst). main.cpp sets up the kernel, then calls
+    game_main(), which never returns.
+[USED] Inspecting memory with QEMU
+    Used to test the game: QEMU monitor `pmemsave` read the video memory
+    (0xfd000000) to count the balls on screen, which is how we confirmed the
+    ball leak fix in Portal.cpp. `screendump` took screenshots, and `sendkey`
+    simulated the keyboard.
+
+
+-------------------------------------------------------------------------------
+2. activité  (Activity, memory, heap, stack, variable scope, buffer overflow)
+-------------------------------------------------------------------------------
+[USED] Heap
+    Sextant's heap is a bump allocator that never frees memory. So the game
+    never allocates during play: the balls live in a fixed pool,
+    GameState.balls[MAX_BALLS] (GameState.h). Throwing a ball reuses a free
+    slot (Portal.cpp: throw_ball), and a ball that leaves the screen frees
+    its slot (Portal.cpp: move_ball). MAX_BALLS = 20 comes from a
+    calculation, explained in GameState.h.
+[USED] Stack
+    Every thread has its own 8 KB stack. The thread objects, the mutex, the
+    semaphores, the screen and the GameState are all local variables of
+    game_main, so they live on thread 0's stack. This is safe because
+    game_main never returns.
+[USED] Local vs global scope (why it matters)
+    Sextant never runs the constructors of global objects. A global
+    BochsScreen, Mutex or Semaphore would stay at 0, not initialised. That is
+    why these objects are locals of game_main (comment in Game.cpp). The only
+    globals we use are plain data with a value fixed at build time:
+      - the GIRDERS, LADDERS, GOAL and PORTAL tables (Level.cpp)
+      - the Semaphore* pointers set to 0 (GameTimer.cpp)
+[USED] Thread of execution / function call frame
+    Each game object (player, portal, rival) runs in its own thread of
+    execution, with its own stack and frames. Threads::run() is the first
+    frame of each thread. When run() returns, the thread ends
+    (thread_exit). The player, portal and rival threads all do this when the
+    human wins.
+[USED] Buffer overflow
+    fill_rect (Graphics.cpp) clips every rectangle to 640x400 before writing
+    pixels, so a wrong coordinate (a ball off the screen, a player at x < 0)
+    can never write outside the video buffer. Without clipping, it would
+    overwrite whatever memory follows the video buffer.
+
+
+-------------------------------------------------------------------------------
+3. ordonnancement  (Threads and scheduling)
+-------------------------------------------------------------------------------
+[USED] Notion of thread
+    3 classes derive from Threads (sextant/Activite/Threads.h) and override
+    run():
+      PlayerThread (Player.h), PortalThread (Portal.h), RivalThread (Rival.h).
+    Each one is created with start() in game_main. Splitting the game into
+    threads by role is the main design choice:
+      - input (the human)
+      - hazard (the portal)
+      - AI (the rival)
+      - display (the render loop)
+[INDIRECT] Context switch: CPU and stack
+    Done by the kernel (cpu_context_switch.S, thread.cpp). Design constraint
+    we followed: the context switch does not save the FPU, so the game uses
+    integers only (positions, speeds and gravity are all int).
+[USED] Creating and destroying a context
+    Creation:    player.start(), portal.start(), rival.start() in game_main.
+    Destruction: run() returns -> THR_ZOMBIE -> the slot becomes EMPTY again.
+    The player, portal and rival threads end this way when the human wins
+    (serial message "player thread ends", "portal thread ends").
+[USED] Thread states
+    The game moves each thread through the states:
+      THR_READY -> THR_RUNNING -> THR_WAITING (blocked in P() on its frame
+      semaphore) -> THR_READY (when the timer interrupt does V()) ->
+      THR_ZOMBIE when run() returns.
+    Most of the time every thread is WAITING, and the CPU runs the idle loop
+    (hlt). This is passive waiting, see chapter 5.
+[USED] Preemptive scheduling
+    The timer interrupt (IRQ0, 1000 Hz) calls sched_clk on every tick, which
+    forces a thread switch. Our own IRQ0 routine game_tick (GameTimer.cpp)
+    replaces sched_clk, but still calls it at the end, so preemption keeps
+    working. No thread has to give up the CPU by itself.
+[NOT USED] Cooperative scheduling
+    Sextant's scheduler is preemptive. The game does not call thread_yield
+    itself.
+[USED] Round Robin
+    The kernel scheduler scans the thread table in a circle and changes
+    thread every tick (1 ms quantum). That is Round Robin. The game relies on
+    it for fairness: all 4 threads get a frame every 20 ms, and none of them
+    can starve the others.
+[NOT USED] FIFO, SJF, priority
+    Not implemented in Sextant, and not needed: the 4 threads have the same
+    importance, and each does a very short job per frame.
+
+
+-------------------------------------------------------------------------------
+4. synchronisation
+-------------------------------------------------------------------------------
+[USED] The problem (race condition)
+    The 4 threads share one GameState (GameState.h):
+      - the player thread moves the player;
+      - the portal thread moves the balls and sets the status to LOST;
+      - the rival thread moves the rival and sets the status to RIVAL_WON;
+      - the render loop reads everything.
+    Without protection, the render loop could draw a ball halfway through
+    its update. Worse, two threads could both change `status` in the same
+    frame.
+[USED] Critical section
+    Each thread's update is one critical section between
+    state_lock.lock() and state_lock.unlock():
+      Player.cpp: PlayerThread::run, Portal.cpp: PortalThread::run,
+      Rival.cpp: RivalThread::run, Game.cpp: the render loop.
+    The render loop's critical section only copies the state. The slow
+    drawing happens after unlock(), so the other threads are not blocked
+    while the screen is drawn.
+[INDIRECT] Atomicity
+    The kernel's Semaphore makes P() and V() atomic by disabling interrupts
+    (cli). Our code depends on it: the mutex and the frame semaphores would
+    be wrong without it.
+[USED] Mutual exclusion
+    Mutex state_lock (game_main, Game.cpp) ensures that only one thread at a
+    time reads or writes GameState.
+[USED] Semaphore
+    4 counting semaphores, created with value 0:
+      player_frame, portal_frame, rival_frame, render_frame (game_main).
+    The timer interrupt calls V() on each one every 20 ms (GameTimer.cpp:
+    game_tick / release_frame). Each thread calls P() at the start of its
+    loop. This is the producer/consumer pattern from the course: the timer
+    interrupt produces frames, and the threads consume them. V() never
+    blocks, which is why it can be called from an interrupt handler.
+    release_frame only calls V() if the value is <= 0, so a slow thread does
+    not pile up frames and then run several in a row.
+[USED] Mutex
+    sextant/Synchronisation/Mutex (a semaphore initialised to 1, with an
+    owner). It protects GameState (see above).
+[NOT USED] Spinlock
+    A spinlock is active waiting: it burns the CPU while it waits. On a
+    single CPU, the waiting thread would spin until the scheduler preempts
+    it. The mutex puts the waiting thread to sleep instead, which is better
+    here.
+[NOT USED] Test&Set
+    The kernel already provides the Mutex and Semaphore, which use cli for
+    atomicity. TestAndSet.S is not needed by the game.
+[USED] Precautions: deadlock
+    Deadlock is impossible here:
+      - there is only ONE mutex, so no thread can hold one lock while
+        waiting for another;
+      - a thread never calls P() on its frame semaphore while holding the
+        mutex: P(frame) always comes before lock().
+[USED] Precautions: starvation
+    The critical sections are short (one frame of updates), and the
+    scheduler is Round Robin, so every thread gets the mutex every frame. The
+    render loop draws outside the lock, so it never keeps the others waiting.
+
+
+-------------------------------------------------------------------------------
+5. clavier_et_interruption  (Keyboard and interrupts)
+-------------------------------------------------------------------------------
+[USED] Active vs passive waiting
+    All game threads wait passively: P() on a semaphore puts the thread in
+    THR_WAITING until the timer interrupt wakes it. There is no busy loop
+    polling the clock. When every thread is waiting, the CPU runs `hlt` in
+    the idle thread.
+[USED] Notion of interrupt (exception, IRQ, software interrupt)
+    The game depends on 2 hardware IRQs:
+      - IRQ0, the timer: paces the game at 50 frames per second;
+      - IRQ1, the keyboard: the player's keys.
+[INDIRECT] Interrupt controller (PIC i8259) and IRQ lines
+    Set up by the kernel (i8259.cpp, irq.cpp). The game only installs its own
+    routine on IRQ0.
+[USED] Interrupt handlers / routines
+    game_tick (GameTimer.cpp) is our own IRQ0 routine, installed with
+    irq_set_routine(IRQ_TIMER, game_tick):
+      1. count the ticks; every 20 ticks, call V() on the 4 frame semaphores;
+      2. call sched_clk so the scheduler keeps running.
+    Only one routine can be installed per IRQ, so game_tick has to chain to
+    sched_clk itself. The routine is short and never blocks, as an interrupt
+    handler should be.
+    The keyboard: the kernel's IRQ1 handler (handler_keyboard) fills
+    key_pressed[]. PlayerThread::run reads it with Keyboard::is_pressed:
+      Z/Q/S/D = move, Z or Space = jump, Enter = restart.
+[INDIRECT] Interrupt tables (IDT)
+    Set up by the kernel (idt.cpp). irq_set_routine fills the table that the
+    IRQ wrappers use.
+
+
+-------------------------------------------------------------------------------
+6. ecran  (Devices, drivers, buses, ports, screen)
+-------------------------------------------------------------------------------
+[USED] Device driver
+    The game draws through the BochsScreen driver (drivers/BochsScreen.h),
+    in 8 bits per pixel (palette) mode, at 640x400. Graphics.h wraps it as
+    GameScreen. Every pixel goes through the driver's paint(), via our
+    fill_rect.
+[USED] Buses
+    main.cpp calls checkBus(0) to scan the PCI bus and find the graphics card
+    and its video memory address. screen.init() fails without it (game_main
+    then prints "graphics mode unavailable" on the serial port).
+[USED] Ports
+    screen.set_palette(palette_vga) sends the 256 colours to the card
+    through the I/O ports 0x3C8 / 0x3C9. Before that, game_main changes
+    entry 255 to bright red for the rival (COLOR_RIVAL, Graphics.h), because
+    the palette has no pure red. Debug messages go out through the serial
+    port COM1 (SerialPort).
+[USED] Memory mapping of the card
+    The video memory is mapped at a physical address (0xfd000000), and the
+    driver writes the pixels straight into it. The game uses double
+    buffering: it draws the whole frame in the hidden page, then
+    swapBuffer() shows it. This prevents flicker.
+[NOT USED] Hercules card
+    The course example is the Hercules card in text mode. The game needs
+    graphics mode, so it uses the same idea (memory-mapped video, a driver)
+    on the Bochs/QEMU graphics card.
+
+
+-------------------------------------------------------------------------------
+PROJECT REQUIREMENTS -> COURSE CHAPTERS
+-------------------------------------------------------------------------------
+Graphics driver                      -> ecran           (BochsScreen, PCI, palette ports, double buffering)
+Several synchronised threads         -> ordonnancement + synchronisation (4 threads, 1 mutex, 4 semaphores)
+At least 2 players, one AI           -> ordonnancement  (PlayerThread = human, RivalThread = AI, PortalThread = enemy)
+Interrupts                           -> clavier_et_interruption (own IRQ0 routine game_tick, keyboard IRQ1)
+Memory management choices            -> activité        (fixed ball pool, locals because there are no global constructors, clipping)
