@@ -16,7 +16,7 @@
 
 #define DANGER_MIN 6                      // a ball closer than this is too close to jump over in time
 #define DANGER_MAX 30                     // a ball farther than this is not a threat yet
-#define JUMP_CHANCE 3                     // when a ball is in danger range: 1 chance in 3 per frame to jump
+#define JUMP_CHANCE 10                    // when a ball is in danger range: 1 chance in 3 per frame to jump
 
 // [ADDED FOR OS PROJECT - FEATURE: Rival AI]
 // girder_under: index of the girder the rival stands on, or -1 (in the air
