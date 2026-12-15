@@ -37,11 +37,6 @@ MV = mv -f
 
 KERNEL_OBJ   = sextant.elf
 
-# [ADDED FOR OS PROJECT - FEATURE: Static Level]
-# Removed the TP applications (Clock Hello InfiniteHello Prod Cons), added the game (Graphics Level Game)
-# [ADDED FOR OS PROJECT - FEATURE: Player Movement] added GameTimer Player
-# [ADDED FOR OS PROJECT - FEATURE: Portal] added Portal
-# [ADDED FOR OS PROJECT - FEATURE: Rival AI] added Rival
 OBJECTSNAMES= main multiboot ioports irq_wrappers exception_wrappers exception i8259 idt irq Screen Keyboard SerialPort timer random handler_tick handler_keyboard memory cpu_context_switch cpu_context  \
 thread sched TestAndSet Mutex Spinlock Semaphore Threads pci vga BochsScreen sprite \
 Graphics Level Game GameTimer Player Portal Rival

@@ -67,12 +67,6 @@ Temporary Items
 
 # End of https://www.gitignore.io/api/c++,macos
 
-# [ADDED FOR OS PROJECT - FEATURE: Repository Setup]
-# Everything make and QEMU produce in build/ is ignored (object files, the
-# kernel image sextant.elf, serial output). Only what is NOT generated and is
-# needed to build and boot is kept: the GRUB boot CD (grub.iso), its files in
-# build/boot/grub/, and build/all-o/.all-objects (keeps the folder where make
-# writes the .o files: git does not store empty folders).
 build/*
 !build/boot/
 build/boot/*
@@ -81,8 +75,6 @@ build/boot/*
 !build/all-o/
 build/all-o/*
 !build/all-o/.all-objects
-# Windows "downloaded from the internet" markers created when copying files into WSL.
 *:Zone.Identifier
-# Course material (slides notes, lab copy, project subject): kept locally, not part of the project code.
 cours/
 Project.pdf
